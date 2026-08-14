@@ -1,11 +1,15 @@
+# type: ignore  # Legacy wxPython/ctypes code; suppress Pylance type-checking noise (runtime is fine).
 import appdirs
 import asyncio
+import ipaddress
 import json
+import locale
 import logging
 import logging.handlers
 import os
 import serial.tools.list_ports
 import re
+import subprocess
 import sys
 from collections import namedtuple
 from dataclasses import dataclass, astuple
@@ -53,6 +57,8 @@ PROFILES_COLUMNS = ["bus_id", "description", "enabled"]
 
 CONFIG_FILE = APP_DIR / "config.json"
 
+HOST_IP_AUTO_LABEL = "Auto-detect (default)"
+
 ProcResult = namedtuple("ProcResult", ("stdout", "stderr", "returncode"))
 
 @dataclass
@@ -99,6 +105,52 @@ else:
     USBIPD = "usbipd"
 
 
+def _decode(b: bytes) -> str:
+    """Decode subprocess output bytes robustly across encodings.
+
+    wsl.exe writes its Windows-side messages as UTF-16 (a NUL byte follows
+    every ASCII character, occasionally with a BOM), while Linux-side output
+    and usbipd output are UTF-8. No branch in this function can raise.
+    """
+    if not b:
+        return ""
+    # 1) BOM-detected UTF-16
+    if b.startswith(b"\xff\xfe"):
+        return b.decode("utf-16-le", errors="replace")
+    if b.startswith(b"\xfe\xff"):
+        return b.decode("utf-16-be", errors="replace")
+    # 2) NUL-heavy data => almost certainly UTF-16 (wsl.exe Windows-side
+    #    messages, incl. the PowerShell admin wrapper). Requiring >= ~12%
+    #    NUL bytes avoids misreading UTF-8 text that happens to contain a
+    #    stray NUL. Use byte parity to pick LE vs BE. errors="replace" means
+    #    truncation can never raise.
+    if b"\x00" in b and b.count(b"\x00") * 8 >= len(b):
+        even = sum(1 for i in range(0, len(b), 2) if b[i] == 0)
+        odd = sum(1 for i in range(1, len(b), 2) if b[i] == 0)
+        if even and not odd:
+            return b.decode("utf-16-be", errors="replace")
+        return b.decode("utf-16-le", errors="replace")
+    # 3) Standard UTF-8 (Linux output, usbipd output)
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    # 4) Not valid UTF-8, but NULs all share one byte parity => likely
+    #    CJK-heavy UTF-16 (low NUL ratio, e.g. a mostly-Chinese message).
+    #    UTF-16LE puts the high byte of ASCII chars at odd indices; UTF-16BE
+    #    at even indices. Reached only after UTF-8 failed, so a valid UTF-8
+    #    stream with a stray NUL is never misread as UTF-16.
+    if b"\x00" in b:
+        odd = sum(1 for i in range(1, len(b), 2) if b[i] == 0)
+        even = sum(1 for i in range(0, len(b), 2) if b[i] == 0)
+        if odd and not even:
+            return b.decode("utf-16-le", errors="replace")
+        if even and not odd:
+            return b.decode("utf-16-be", errors="replace")
+    # 5) Last resort: system codepage; never raises
+    return b.decode(locale.getpreferredencoding(False), errors="replace")
+
+
 async def run(args, decode=True):
     CREATE_NO_WINDOW = 0x08000000
     if isinstance(args, str):
@@ -119,7 +171,7 @@ async def run(args, decode=True):
     stdout, stderr = await proc.communicate()
     # Recreate a basic "process results" object to return.
     if decode:
-        return ProcResult(stdout.decode(), stderr.decode(), proc.returncode)
+        return ProcResult(_decode(stdout), _decode(stderr), proc.returncode)
     else:
         return ProcResult(stdout, stderr, proc.returncode)
 
@@ -138,6 +190,44 @@ def get_icon(name="usb.ico"):
     icon = get_resource(name)
     if icon is not None:
         return wx.Icon(str(icon), wx.BITMAP_TYPE_ICO)
+
+
+def get_local_ipv4s():
+    """Return a list of (ip, interface_alias) for local IPv4 adapters."""
+    script = (
+        "$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;"
+        "Get-NetIPAddress -AddressFamily IPv4 |"
+        "Select-Object IPAddress, InterfaceAlias | ConvertTo-Json"
+    )
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            creationflags=0x08000000,
+            timeout=15,
+        )
+        data = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+        if isinstance(data, dict):
+            data = [data]
+        seen = set()
+        result = []
+        for item in data:
+            ip = str(item.get("IPAddress", "")).strip()
+            alias = str(item.get("InterfaceAlias", "")).strip()
+            if ip and ip not in seen:
+                try:
+                    addr = ipaddress.ip_address(ip)
+                except ValueError:
+                    continue
+                # Skip loopback and link-local (APIPA) addresses; they are
+                # never useful for WSL to connect back to the host.
+                if addr.is_loopback or addr.is_link_local:
+                    continue
+                seen.add(ip)
+                result.append((ip, alias))
+        return result
+    except Exception:
+        return []
 
 
 class WslUsbGui(wx.Frame):
@@ -168,6 +258,8 @@ class WslUsbGui(wx.Frame):
         self.close_to_tray = True
         # Whether to flash taskbar / request user attention when a new USB device appears while unfocussed
         self.notify_on_new_device = True
+        # Host IP passed to `usbipd attach --wsl --host-ip <ip>`; None = auto-detect
+        self.host_ip = None
 
 
         self.load_config()
@@ -552,6 +644,7 @@ class WslUsbGui(wx.Frame):
                 self.auto_start_at_boot = config.get("auto_start_at_boot", self.auto_start_at_boot)
                 self.close_to_tray = config.get("close_to_tray", self.close_to_tray)
                 self.notify_on_new_device = config.get("notify_on_new_device", self.notify_on_new_device)
+                self.host_ip = config.get("host_ip", None)
 
         except Exception as ex:
             pass
@@ -566,6 +659,7 @@ class WslUsbGui(wx.Frame):
             auto_start_at_boot=self.auto_start_at_boot,
             close_to_tray=self.close_to_tray,
             notify_on_new_device=self.notify_on_new_device,
+            host_ip=self.host_ip,
 
         )
         CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -692,6 +786,8 @@ class WslUsbGui(wx.Frame):
 
         if result is None or (result.returncode != 0):
             command = [USBIPD, "attach", "--wsl", "--busid=" + device.BusId]
+            if self.host_ip:
+                command += ["--host-ip", self.host_ip]
             result = await WslUsbGui.usbipd_run_admin_if_needed(command, msg)
 
         status = f"Attached: {device.Description}"
@@ -843,8 +939,8 @@ class WslUsbGui(wx.Frame):
         dlg.Destroy()
 
     def get_selection(self, available=False, attached=False, verbose=True) -> Optional[Device]:
-        if not available or attached:
-            # If nether specified, return either
+        if not (available or attached):
+            # If neither specified, return either
             attached = available = True
         if available:
             item = self.available_listbox.GetFirstSelected()
@@ -908,7 +1004,7 @@ class WslUsbGui(wx.Frame):
 
     @staticmethod
     def device_ident(device: Device):
-        vid, pid, serial = re.search(r"\\VID_([0-9A-Fa-f]+)&PID_([0-9A-Fa-f]+)\\([&0-9A-Za-z]+)$", device.InstanceId).groups()
+        vid, pid, serial = re.search(r"\\VID_([0-9A-Fa-f]+)&PID_([0-9A-Fa-f]+)\\([&0-9A-Za-z_]+)$", device.InstanceId).groups()
         return vid, pid, serial
 
 
@@ -1223,40 +1319,43 @@ class WslUsbGui(wx.Frame):
         self.refresh(delay=3)
 
     async def detach_wsl(self, event=None):
-        device = self.get_selection(attached=True)
-        if not device:
-            log.error("no selection to detach")
-            return  # no selected item
-        log.info(f"Detach {device.BusId} {device.Description}")
+        try:
+            device = self.get_selection(attached=True)
+            if not device:
+                log.error("no selection to detach")
+                return  # no selected item
+            log.info(f"Detach {device.BusId} {device.Description}")
 
-        # Find and disable matching profiles to prevent auto re-attach
-        profiles_disabled = 0
-        for profile in self.pinned_profiles:
-            desc = profile.Description
-            if profile.InstanceId or profile.BusId:
-                # Only fallback to description if no other filter set
-                desc = None
+            # Find and disable matching profiles to prevent auto re-attach
+            profiles_disabled = 0
+            for profile in self.pinned_profiles:
+                desc = profile.Description
+                if profile.InstanceId or profile.BusId:
+                    # Only fallback to description if no other filter set
+                    desc = None
 
-            # Check if this profile matches the device
-            if profile.BusId and not self.compare_profile_value(profile.BusId, device.BusId):
-                continue
-            if profile.InstanceId and not self.compare_profile_value(profile.InstanceId, device.InstanceId):
-                continue
-            if desc and not self.compare_profile_value(desc, device.Description):
-                continue
+                # Check if this profile matches the device
+                if profile.BusId and not self.compare_profile_value(profile.BusId, device.BusId):
+                    continue
+                if profile.InstanceId and not self.compare_profile_value(profile.InstanceId, device.InstanceId):
+                    continue
+                if desc and not self.compare_profile_value(desc, device.Description):
+                    continue
 
-            # This profile matches - disable it
-            if profile.enabled:
-                profile.enabled = False
-                profiles_disabled += 1
-                log.info(f"Disabled matching profile: BusId={profile.BusId}, Description={profile.Description}, InstanceId={profile.InstanceId}")
+                # This profile matches - disable it
+                if profile.enabled:
+                    profile.enabled = False
+                    profiles_disabled += 1
+                    log.info(f"Disabled matching profile: BusId={profile.BusId}, Description={profile.Description}, InstanceId={profile.InstanceId}")
 
-        if profiles_disabled > 0:
-            self.save_config()
-            self.update_pinned_listbox()
+            if profiles_disabled > 0:
+                self.save_config()
+                self.update_pinned_listbox()
 
-        await self.detach_wsl_usb(device.BusId)
-        self.refresh(delay=2)
+            await self.detach_wsl_usb(device.BusId)
+            self.refresh(delay=2)
+        except Exception:
+            log.exception("detach_wsl")
 
     def auto_attach_wsl(self, event=None):
         global pop
@@ -2028,10 +2127,23 @@ class SettingsWindow(wx.Dialog):
         self.notify_new_device_checkbox = wx.CheckBox(outer_panel, label="Taskbar notifications")
         self.notify_new_device_checkbox.SetValue(parent.notify_on_new_device)
 
+        # Host IP selection for usbipd --host-ip
+        host_ip_label = wx.StaticText(outer_panel, label="Host IP for WSL attach (usbipd --host-ip):")
+        self.host_ip_combo = wx.ComboBox(outer_panel, value="", style=wx.CB_DROPDOWN, size=(360, -1))
+        self.refresh_ip_button = wx.Button(outer_panel, label="Refresh")
+        self.Bind(wx.EVT_BUTTON, self.refresh_host_ips, self.refresh_ip_button)
+        self._populate_host_ips(parent.host_ip)
+
+        host_ip_sizer = wx.BoxSizer(wx.HORIZONTAL)
+        host_ip_sizer.Add(self.host_ip_combo, 1, wx.ALL | wx.EXPAND, border=4)
+        host_ip_sizer.Add(self.refresh_ip_button, 0, wx.ALL, border=4)
+
         # Add checkboxes to sizer
         sizer.Add(self.minimize_tray_checkbox, 0, wx.ALL | wx.ALIGN_LEFT, border=8)
         sizer.Add(self.auto_start_checkbox, 0, wx.ALL | wx.ALIGN_LEFT, border=8)
         sizer.Add(self.notify_new_device_checkbox, 0, wx.ALL | wx.ALIGN_LEFT, border=8)
+        sizer.Add(host_ip_label, 0, wx.LEFT | wx.RIGHT | wx.TOP, border=8)
+        sizer.Add(host_ip_sizer, 0, wx.EXPAND | wx.LEFT | wx.RIGHT, border=8)
 
         close_button = wx.Button(outer_panel, label="Close")
         sizer.AddSpacer(8)
@@ -2048,6 +2160,39 @@ class SettingsWindow(wx.Dialog):
         self.SetSizerAndFit(outer_sizer)
 
 
+    def _populate_host_ips(self, selected_ip=None):
+        self.host_ip_combo.Clear()
+        self.host_ip_combo.Append(HOST_IP_AUTO_LABEL)
+        for ip, alias in get_local_ipv4s():
+            label = f"{ip} ({alias})" if alias else ip
+            self.host_ip_combo.Append(label)
+
+        if selected_ip:
+            idx = None
+            for i in range(self.host_ip_combo.GetCount()):
+                entry = self.host_ip_combo.GetString(i)
+                if entry == selected_ip or entry.split(" ")[0] == selected_ip:
+                    idx = i
+                    break
+            if idx is None:
+                # A previously saved IP that is not on any current adapter; keep it selectable.
+                self.host_ip_combo.Append(selected_ip)
+                idx = self.host_ip_combo.GetCount() - 1
+            self.host_ip_combo.SetSelection(idx)
+        else:
+            self.host_ip_combo.SetSelection(0)
+
+    def refresh_host_ips(self, event=None):
+        value = self.host_ip_combo.GetValue().strip()
+        selected_ip = None if value in ("", HOST_IP_AUTO_LABEL) else value.split(" ")[0]
+        self._populate_host_ips(selected_ip)
+
+    def _get_host_ip_selection(self):
+        value = self.host_ip_combo.GetValue().strip()
+        if not value or value == HOST_IP_AUTO_LABEL:
+            return None
+        return value.split(" ")[0]
+
     def Save(self, _):
         need_save = False
         if self.minimize_tray_checkbox.Value != self.parent.close_to_tray:
@@ -2061,6 +2206,22 @@ class SettingsWindow(wx.Dialog):
 
         if self.notify_new_device_checkbox.Value != self.parent.notify_on_new_device:
             self.parent.notify_on_new_device = self.notify_new_device_checkbox.Value
+            need_save = True
+
+        new_host_ip = self._get_host_ip_selection()
+        if new_host_ip:
+            try:
+                ipaddress.ip_address(new_host_ip)
+            except ValueError:
+                wx.MessageBox(
+                    f"Invalid host IP address: {new_host_ip}",
+                    "Invalid IP",
+                    wx.OK | wx.ICON_ERROR,
+                    self,
+                )
+                return
+        if new_host_ip != self.parent.host_ip:
+            self.parent.host_ip = new_host_ip
             need_save = True
 
         if need_save:

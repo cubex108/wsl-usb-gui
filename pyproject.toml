@@ -2,7 +2,8 @@
 name = "wsl-usb-gui"
 description = "WSL USB Management Tool"
 authors = [
-    { name = "Andrew Leech", email = "andrew@alelec.net" }
+    { name = "Andrew Leech", email = "andrew@alelec.net" },
+    { name = "Barry Ruan", email = "cubex@foxmail.com" }
 ]
 dynamic = ["version"]
 dependencies = [

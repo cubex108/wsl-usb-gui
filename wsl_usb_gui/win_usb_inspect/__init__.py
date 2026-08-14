@@ -2168,7 +2168,12 @@ def GetDriverKeyName(Hub: HANDLE, ConnectionIndex: int):
 
     if not success:
         error = GetLastError()
-        raise WinError(error)
+        # Device is likely in a transient state (e.g. mid detach/re-enumeration);
+        # treat as "no driver key" instead of raising, since the only caller
+        # already handles OSError exactly this way.
+        if DEBUG:
+            log.debug(f"GetDriverKeyName failed: {WinError(error)}")
+        return ""
         # goto GetDriverKeyNameError;
 
     # Allocate space to hold the driver key name
@@ -2205,7 +2210,10 @@ def GetDriverKeyName(Hub: HANDLE, ConnectionIndex: int):
 
     if not success:
         error = GetLastError()
-        raise WinError(get_last_error())
+        # Same transient-state handling as the first query above.
+        if DEBUG:
+            log.debug(f"GetDriverKeyName (full name query) failed: {WinError(error)}")
+        return ""
         # goto GetDriverKeyNameError;
 
     # Convert the driver key name
